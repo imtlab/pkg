@@ -1,15 +1,16 @@
 package envvars
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 //	"log"	//	only used if lines marked DEBUG are uncommented
 	"os"
 	"strings"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/session"
-	"github.com/aws/aws-sdk-go/service/kms"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"		//	AWS Shared Configuration
+	kmsService "github.com/aws/aws-sdk-go-v2/service/kms"
 )
 
 /*
@@ -88,31 +89,46 @@ type tEnvVar struct {
 	Encrypted	bool
 }
 
-func (p *tEnvVar) decrypt(key string, pKMS *kms.KMS, encryptionContext map[string]*string) (err error) {
+func (p *tEnvVar) decrypt(key string, pKMSClient *kmsService.Client, encryptionContext map[string]string) (err error) {
 	//func (enc *Encoding) DecodeString(s string) ([]byte, error)
 	var xDecodedBytes []byte
 	if xDecodedBytes, err = base64.StdEncoding.DecodeString(p.Ciphertext); nil == err {
 		/*	NOTE:
-			According to the kms package documentation at https://pkg.go.dev/github.com/aws/aws-sdk-go/service/kms#DecryptInput
-			EncryptionContext is "optional, but it is strongly recommended".
-			But it says essentially the same thing about the KeyId struct field.  To Wit:
+			According to the kms package documentation at https://pkg.go.dev/github.com/aws/aws-sdk-go-v2/service/kms#DecryptInput
 				If you used a symmetric encryption KMS key, KMS can get the KMS key from metadata
 				that it adds to the symmetric ciphertext blob.  However, it is always recommended
 				as a best practice.  This practice ensures that you use the KMS key that you intend.
 			Yet the sample code in the "Decrypt secrets snippet" (provided by the AWS Lamba Function
 			configuration UI when encrypting the environment variables) doesn't include KeyId.
 		*/
-		pDecryptInput := &kms.DecryptInput{
+		/*
+		type DecryptInput struct {
+			//	Ciphertext to be decrypted. The blob includes metadata.
+			CiphertextBlob []byte
+
+			//	Specifies the encryption context to use when decrypting the data.  An encryption context
+			//	is valid only for [cryptographic operations] with a symmetric encryption KMS key.
+			//	An encryption context is a collection of non-secret key-value pairs that represent additional authenticated data.
+			//	When you use an encryption context to encrypt data, you must specify the same (an exact case-sensitive match)
+			//	encryption context to decrypt the data.
+			//	An encryption context is supported only on operations with symmetric encryption KMS keys.
+			EncryptionContext map[string]string
+
+			...
+		}
+		*/
+		pDecryptInput := &kmsService.DecryptInput{
 			CiphertextBlob:		xDecodedBytes,
 			EncryptionContext:	encryptionContext,
 		}
 
-//		log.Println(`Calling pKMS.Decrypt()`)											//<<<<	DEBUG
+//		log.Println(`Calling pKMSClient.Decrypt()`)										//<<<<	DEBUG
 
 		//func (c *KMS) Decrypt(input *DecryptInput) (*DecryptOutput, error)
-		var pDecryptOutput *kms.DecryptOutput
-		if pDecryptOutput, err = pKMS.Decrypt(pDecryptInput); nil == err {
-//		log.Println(`Exited pKMS.Decrypt()`)											//<<<<	DEBUG
+		var pDecryptOutput *kmsService.DecryptOutput
+		//func (c *Client) Decrypt(ctx context.Context, params *DecryptInput, optFns ...func(*Options)) (*DecryptOutput, error)
+		if pDecryptOutput, err = pKMSClient.Decrypt(context.Background(), pDecryptInput); nil == err {
+//			log.Println(`Exited pKMSClient.Decrypt()`)									//<<<<	DEBUG
 
 			//	Plaintext is a byte array, so convert to string
 			p.Plaintext = string(pDecryptOutput.Plaintext[:])
@@ -183,28 +199,29 @@ func (m TEnvVarMap) Validate() (err error) {
 				}
 			}
 
-			if awsLambdaFuncName = os.Getenv(kAwsLambdaFuncName); 0 == len(awsRegion) {
+			if awsLambdaFuncName = os.Getenv(kAwsLambdaFuncName); 0 == len(awsLambdaFuncName) {
 				xMissing = append(xMissing, kAwsLambdaFuncName)
 			}
 
 			if 0 == len(xMissing) {
-				//	yeschiree there's a seschschion in seschschion
-				pSession		:= session.Must(session.NewSession())
-				pConfigRegion	:= aws.NewConfig().WithRegion(awsRegion)
-				//func New(p client.ConfigProvider, cfgs ...*aws.Config) *KMS
-				//	Create a KMS client with additional configuration
-				pKMS			:= kms.New(pSession, pConfigRegion)
+				var awsSharedConfig aws.Config
+				if awsSharedConfig, err = config.LoadDefaultConfig(context.Background(), config.WithRegion(awsRegion)); nil == err {
+					//func NewFromConfig(cfg aws.Config, optFns ...func(*Options)) *Client
+					pKMSClient := kmsService.NewFromConfig(awsSharedConfig)
 
-				encryptionContext := aws.StringMap(map[string]string{`LambdaFunctionName`: awsLambdaFuncName})
+					encryptionContext := map[string]string{`LambdaFunctionName`: awsLambdaFuncName}
 
-				//	range over the map to decrypt the items requiring it
-				for key, pEnvVar := range m {
-//					log.Printf(`key = %s; Encrypted = %v`, key, pEnvVar.Encrypted)		//<<<<	DEBUG
-					if pEnvVar.Encrypted {
-						if err = pEnvVar.decrypt(key, pKMS, encryptionContext); nil != err {
-							break
+					//	range over the map to decrypt the items requiring it
+					for key, pEnvVar := range m {
+//						log.Printf(`key = %s; Encrypted = %v`, key, pEnvVar.Encrypted)	//<<<<	DEBUG
+						if pEnvVar.Encrypted {
+							if err = pEnvVar.decrypt(key, pKMSClient, encryptionContext); nil != err {
+								break
+							}
 						}
 					}
+				} else {
+					err = fmt.Errorf(`: %w`, err)
 				}
 			} else {
 				err = fmt.Errorf(`Missing lambda runtime environment variables: %s`, strings.Join(xMissing, `, `))
